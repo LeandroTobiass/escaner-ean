@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Escáner EAN</title>
+<style>
+  body{margin:0;padding:16px;font-family:-apple-system,system-ui,sans-serif;background:#111;color:#fff;text-align:center}
+  #lector{position:relative;max-width:480px;margin:0 auto}
+  #video{display:block;width:100%}
+  #guia{position:absolute;left:5%;top:30%;width:90%;height:40%;border:3px solid #fff;box-sizing:border-box;pointer-events:none}
+  [hidden]{display:none!important}
+  #codigo{font-size:32px;font-family:monospace;margin:16px 0;min-height:40px}
+  button{display:block;width:100%;max-width:480px;margin:10px auto;padding:18px;font-size:20px;border:0;border-radius:12px;background:#333;color:#fff}
+  #copiar{background:#0a7d32;font-size:26px;font-weight:bold;padding:24px}
+  button:disabled{opacity:.4}
+  #estado{color:#bbb;min-height:20px}
+  ul{list-style:none;padding:0;max-width:480px;margin:16px auto}
+  li button{padding:12px;font-family:monospace;font-size:18px}
+</style>
+</head>
+<body>
+<button id="copiar" disabled>Copiar</button>
+<div id="estado"></div>
+<div id="lector" hidden><video id="video" playsinline muted autoplay></video><div id="guia"></div></div>
+<div id="codigo">—</div>
+<button id="escanear">Escanear</button>
+<ul id="historial"></ul>
+
+<script src="https://unpkg.com/@zxing/library@0.21.3/umd/index.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+let lector, flujo, turno = 0, previo = "", actual = "", activo = false;
+const lienzo = document.createElement("canvas");
+
+// Comprueba el dígito verificador para descartar lecturas erróneas (EAN-8, UPC-A, EAN-13)
+function valido(c){
+  if(!/^(\d{8}|\d{12}|\d{13})$/.test(c)) return false;
+  const d = c.split("").map(Number), control = d.pop();
+  const suma = d.reverse().reduce((s,n,i) => s + n * (i % 2 === 0 ? 3 : 1), 0);
+  return (10 - suma % 10) % 10 === control;
+}
+
+async function copiar(texto){
+  try{
+    await navigator.clipboard.writeText(texto);
+    $("estado").textContent = "✓ Copiado: " + texto;
+    $("copiar").textContent = "✓ Copiado " + texto;
+  }catch(e){
+    $("estado").textContent = "Tocá el botón verde para copiar.";
+  }
+}
+
+let quiere = false, cola = Promise.resolve();
+
+// La cámara queda encendida: cada código distinto reemplaza al anterior
+function leido(texto){
+  if(!activo || !valido(texto) || texto === actual) return;
+  actual = texto;
+  $("codigo").textContent = texto;
+  $("copiar").disabled = false;
+  $("copiar").textContent = "Copiar " + texto;
+  $("estado").textContent = "Código leído";
+  copiar(texto); // copia solo donde el navegador lo permite; si no, queda el botón
+  if(navigator.vibrate) navigator.vibrate(100);
+
+  const li = document.createElement("li"), b = document.createElement("button");
+  b.textContent = texto;
+  b.onclick = () => copiar(texto);
+  li.appendChild(b);
+  $("historial").prepend(li);
+  while($("historial").children.length > 10) $("historial").lastChild.remove();
+}
+
+// Analiza la franja central de la imagen a la resolución real de la cámara
+function analizar(miTurno){
+  if(!activo || miTurno !== turno) return;
+  const v = $("video");
+  if(v.videoWidth){
+    const sw = v.videoWidth * 0.9, sh = v.videoHeight * 0.4;
+    const w = Math.round(Math.min(sw, 1280)), h = Math.round(sh * w / sw);
+    lienzo.width = w; lienzo.height = h;
+    const ctx = lienzo.getContext("2d", {willReadFrequently:true});
+    ctx.drawImage(v, v.videoWidth * 0.05, v.videoHeight * 0.3, sw, sh, 0, 0, w, h);
+    const px = ctx.getImageData(0, 0, w, h).data, gris = new Uint8ClampedArray(w * h);
+    for(let i = 0; i < gris.length; i++) gris[i] = (px[i*4] + 2 * px[i*4+1] + px[i*4+2]) >> 2;
+    try{
+      const imagen = new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(new ZXing.RGBLuminanceSource(gris, w, h)));
+      const texto = lector.decodeWithState(imagen).getText();
+      // Dos lecturas iguales seguidas evitan números equivocados
+      if(texto === previo) leido(texto);
+      previo = texto;
+    }catch(e){} // sin código en este cuadro
+  }
+  setTimeout(() => analizar(miTurno), 60);
+}
+
+async function encender(){
+  if(activo) return;
+  try{
+    if(!lector){
+      const F = ZXing.BarcodeFormat;
+      lector = new ZXing.MultiFormatReader();
+      lector.setHints(new Map([
+        [ZXing.DecodeHintType.POSSIBLE_FORMATS, [F.EAN_13, F.EAN_8, F.UPC_A]],
+        [ZXing.DecodeHintType.TRY_HARDER, true]
+      ]));
+    }
+    $("estado").textContent = "Abriendo cámara…";
+    flujo = await navigator.mediaDevices.getUserMedia({video:{facingMode:"environment", width:{ideal:1920}, height:{ideal:1080}}});
+    $("video").srcObject = flujo;
+    $("lector").hidden = false;
+    await $("video").play();
+    activo = true;
+    previo = "";
+    $("escanear").textContent = "Detener";
+    $("estado").textContent = "Apuntá a las barras, a unos 15 o 20 cm";
+    analizar(++turno);
+  }catch(e){
+    quiere = false;
+    soltar();
+    $("estado").textContent = "No se pudo abrir la cámara. Abrí esta página en Safari (no dentro de otra app) y permití el acceso a la cámara. Detalle: " + e;
+  }
+}
+
+function soltar(){
+  if(flujo) flujo.getTracks().forEach(t => t.stop());
+  flujo = null;
+  $("lector").hidden = true;
+}
+
+async function apagar(){
+  if(!activo) return;
+  activo = false;
+  soltar();
+  $("escanear").textContent = "Escanear";
+  $("estado").textContent = "Cámara detenida";
+}
+
+// Encola encendidos y apagados para que no se pisen
+function ajustar(){
+  cola = cola.then(() => (quiere && !document.hidden) ? encender() : apagar());
+}
+
+$("escanear").onclick = () => { quiere = !activo; ajustar(); };
+
+// iOS congela la cámara al cambiar de pestaña o app: se apaga y se vuelve a abrir
+document.addEventListener("visibilitychange", ajustar);
+
+$("copiar").onclick = () => copiar(actual);
+</script>
+</body>
+</html>
